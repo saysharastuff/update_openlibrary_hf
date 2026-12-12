@@ -238,17 +238,17 @@ def sniff_schema(path: str) -> pa.Schema:
 
 def records_to_table(records: list[dict], schema: pa.Schema) -> pa.Table:
     """Coerce text fields explicitly; retain nulls and native numeric values."""
+    text_fields = {field.name for field in schema if pa.types.is_string(field.type)}
+    # Keep sparse records sparse. Arrow supplies nulls for missing schema fields.
+    # Checking field types once avoids repeating it for every missing cell.
     return pa.Table.from_pylist([
         {
-            field.name: (
-                str(rec[field.name])
-                if pa.types.is_string(field.type) and rec.get(field.name) is not None
-                else rec.get(field.name)
-            )
-            for field in schema
+            name: str(value) if name in text_fields and value is not None else value
+            for name, value in rec.items()
         }
         for rec in records
     ], schema=schema)
+
 
 
 def convert_cli(args: argparse.Namespace):
