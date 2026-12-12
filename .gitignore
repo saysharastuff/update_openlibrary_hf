@@ -3,3 +3,8 @@ ol_dumps/
 __pycache__/
 *.pyc
 .env
+.venv/
+ol_dump_*.txt.gz*
+ol_sync_manifest.json
+*_schema.json
+*.parquet

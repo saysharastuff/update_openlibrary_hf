@@ -1,8 +1,4 @@
---find-links https://download.pytorch.org/whl/torch
---find-links https://download.pytorch.org/whl/torchvision
-
-# Dependencies
-txtai[api, cloud, graph, vectors]
-torch==2.7.1+cpu
-torchvision==0.22.1+cpu
-plotly==6.1.2
+# Runtime dependencies for openlibrary_pipeline.py (Python 3.11+).
+requests>=2.32,<3
+pyarrow>=18,<27
+huggingface_hub>=0.32,<3
