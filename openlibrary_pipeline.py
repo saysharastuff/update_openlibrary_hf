@@ -192,7 +192,7 @@ def _normalize(rec: dict) -> dict:
     return rec
 
 
-def iter_records(path: str):
+def iter_records(path: str, *, normalize: bool = True):
     """Yield normalized objects, skipping malformed JSON and non-object records."""
     with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as fh:
         for line in fh:
@@ -201,39 +201,39 @@ def iter_records(path: str):
             except json.JSONDecodeError:
                 continue
             if isinstance(rec, dict):
-                yield _normalize(rec)
+                yield _normalize(rec) if normalize else rec
 
 
 def sniff_schema(path: str) -> pa.Schema:
     """Infer one schema across the dump; nulls do not change a field's type."""
-    field_types: Dict[str, pa.DataType] = {}
-    for rec in iter_records(path):
+    field_types: Dict[str, str] = {}
+    # Nested objects become strings during conversion; serializing them here
+    # would duplicate that work across every record in a full dump.
+    for rec in iter_records(path, normalize=False):
         for k, v in rec.items():
-            # Values are normalized Python primitives. Avoid pa.scalar here:
-            # it probes for optional pandas on every value when pandas is absent.
             if v is None:
-                typ = pa.null()
+                typ = "null"
             elif isinstance(v, bool):
-                typ = pa.bool_()
+                typ = "bool"
             elif isinstance(v, int) and -(2**63) <= v < 2**63:
-                typ = pa.int64()
+                typ = "int64"
             elif isinstance(v, float):
-                typ = pa.float64()
+                typ = "float64"
             else:
-                typ = pa.string()
-            prev = field_types.get(k, pa.null())
-            if pa.types.is_null(typ):
+                typ = "string"
+            prev = field_types.get(k, "null")
+            if typ == "null":
                 field_types.setdefault(k, prev)
-            elif pa.types.is_null(prev):
+            elif prev == "null":
                 field_types[k] = typ
             elif prev != typ:
-                # Preserve conflicting values as text rather than lose precision.
-                field_types[k] = pa.string()
+                field_types[k] = "string"
 
     return pa.schema([
-        pa.field(name, pa.string() if pa.types.is_null(typ) else typ)
+        pa.field(name, pa.type_for_alias("string" if typ == "null" else typ))
         for name, typ in sorted(field_types.items())
     ])
+
 
 
 def records_to_table(records: list[dict], schema: pa.Schema) -> pa.Table:
