@@ -209,9 +209,17 @@ def sniff_schema(path: str) -> pa.Schema:
     field_types: Dict[str, pa.DataType] = {}
     for rec in iter_records(path):
         for k, v in rec.items():
-            try:
-                typ = pa.scalar(v).type
-            except (pa.ArrowException, OverflowError):
+            # Values are normalized Python primitives. Avoid pa.scalar here:
+            # it probes for optional pandas on every value when pandas is absent.
+            if v is None:
+                typ = pa.null()
+            elif isinstance(v, bool):
+                typ = pa.bool_()
+            elif isinstance(v, int) and -(2**63) <= v < 2**63:
+                typ = pa.int64()
+            elif isinstance(v, float):
+                typ = pa.float64()
+            else:
                 typ = pa.string()
             prev = field_types.get(k, pa.null())
             if pa.types.is_null(typ):

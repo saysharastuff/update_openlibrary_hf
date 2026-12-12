@@ -68,6 +68,16 @@ class PipelineTests(unittest.TestCase):
         tables, _, _ = self.convert([{"n": 9007199254740993}, {"n": 1.5}])
         self.assertEqual(pa.concat_tables(tables)["n"].to_pylist(), ["9007199254740993", "1.5"])
 
+    def test_large_integers_are_text_without_precision_loss(self):
+        tables, _, _ = self.convert([{"n": 2**80}, {"n": 1}])
+        self.assertEqual(pa.concat_tables(tables)["n"].to_pylist(), [str(2**80), "1"])
+
+    def test_boolean_fields_remain_boolean(self):
+        tables, _, _ = self.convert([{"active": True}, {"active": None}, {"active": False}])
+        table = pa.concat_tables(tables)
+        self.assertEqual(table.schema.field("active").type, pa.bool_())
+        self.assertEqual(table["active"].to_pylist(), [True, None, False])
+
     def test_nested_values_and_null_only_fields(self):
         tables, _, _ = self.convert([{"nested": {"name": "Ada"}, "empty": None}, {"nested": ["Grace"]}])
         rows = pa.concat_tables(tables).to_pylist()
