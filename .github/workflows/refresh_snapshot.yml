@@ -1,0 +1,44 @@
+name: Refresh November 2026 snapshot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openlibrary-snapshot-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      REFRESH_DATA_DIR: ${{ runner.temp }}/openlibrary-refresh
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Prepare disk space on the disposable runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h "$RUNNER_TEMP"
+          python -c 'import os, shutil; free=shutil.disk_usage(os.environ["RUNNER_TEMP"]).free; assert free >= 30 * 1024**3, f"Need 30 GiB free, have {free / 1024**3:.1f} GiB"'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify, stage, and publish the complete snapshot
+        run: python -u tools/refresh_snapshot.py
+      - name: Preserve refresh status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-refresh-status
+          path: ${{ runner.temp }}/openlibrary-refresh/refresh-state.json
+          if-no-files-found: ignore
