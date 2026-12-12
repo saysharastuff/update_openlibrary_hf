@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 360
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      REFRESH_DATA_DIR: ${{ runner.temp }}/openlibrary-refresh
+      REFRESH_DATA_DIR: /tmp/openlibrary-refresh
       HF_HUB_DISABLE_PROGRESS_BARS: '1'
     steps:
       - uses: actions/checkout@v4
@@ -40,5 +40,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: snapshot-refresh-status
-          path: ${{ runner.temp }}/openlibrary-refresh/refresh-state.json
+          path: ${{ env.REFRESH_DATA_DIR }}/refresh-state.json
           if-no-files-found: ignore
