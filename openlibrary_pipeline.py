@@ -15,11 +15,11 @@ import json
 import os
 import re
 import time
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Dict
 
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
@@ -35,7 +35,7 @@ CHUNK_SIZE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GB – chunked upload threshold
 
 # Limit Parquet parts to roughly 3 GB of uncompressed JSON data
 TARGET_BYTES = 3 * 1024 ** 3
-BATCH_ROWS   = 50_000          # Arrow/Pandas rows kept in memory before writing
+BATCH_ROWS   = 50_000          # Records kept in memory before writing
 
 FILES: Dict[str, str] = {
     "ol_dump_authors_latest.txt.gz": "https://openlibrary.org/data/ol_dump_authors_latest.txt.gz",
@@ -74,6 +74,10 @@ def ensure_branch_exists(branch: str = "backup/raw") -> None:
 
 def upload_with_chunks(local_path: str | Path, repo_path: str, *, dry: bool = False, branch: str | None = None):
     """Upload *local_path* to the Hub, splitting >5 GB files into 5 GB parts."""
+    if dry:
+        print(f"Would upload {local_path} to {HF_REPO_ID}/{repo_path}")
+        return
+
     local_path = str(local_path)
     size = os.path.getsize(local_path)
     revision = branch or ("backup/raw" if local_path.endswith(".txt.gz") else "main")
@@ -131,7 +135,11 @@ def save_manifest(data: Dict[str, dict]):
 # ────────────────────────────────────────────────────────────────
 
 def _download_upload(name: str, url: str, manifest: Dict[str, dict], *, dry: bool, keep: bool):
-    lm = get_last_modified(url) if not dry else "<dry>"
+    if dry:
+        print(f"Would fetch {url} and upload to {HF_REPO_ID}/backup/raw/{name}")
+        return
+
+    lm = get_last_modified(url)
     if not dry and manifest.get(name, {}).get("source_last_modified") == lm and Path(name).exists():
         print(f"✅ {name} already up‑to‑date")
         return
@@ -184,106 +192,125 @@ def _normalize(rec: dict) -> dict:
     return rec
 
 
-def sniff_schema(path: str) -> pa.Schema:
-    """Stream *path* once to determine the Parquet schema."""
-    field_types: Dict[str, pa.DataType] = {}
+def iter_records(path: str):
+    """Yield normalized objects, skipping malformed JSON and non-object records."""
     with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             try:
-                record_json = line.rsplit("\t", 1)[-1]
-                rec = _normalize(json.loads(record_json))
+                rec = json.loads(line.rsplit("\t", 1)[-1])
             except json.JSONDecodeError:
                 continue
-            for k, v in rec.items():
-                if v is None:
-                    typ = pa.string()
-                else:
-                    try:
-                        typ = pa.scalar(v).type
-                    except Exception:
-                        typ = pa.string()
-                prev = field_types.get(k)
-                if prev is None:
-                    field_types[k] = typ
-                elif prev != typ:
-                    field_types[k] = pa.string()
+            if isinstance(rec, dict):
+                yield _normalize(rec)
 
-    fields = [pa.field(name, field_types.get(name, pa.string())) for name in sorted(field_types)]
-    return pa.schema(fields)
+
+def sniff_schema(path: str) -> pa.Schema:
+    """Infer one schema across the dump; nulls do not change a field's type."""
+    field_types: Dict[str, pa.DataType] = {}
+    for rec in iter_records(path):
+        for k, v in rec.items():
+            try:
+                typ = pa.scalar(v).type
+            except (pa.ArrowException, OverflowError):
+                typ = pa.string()
+            prev = field_types.get(k, pa.null())
+            if pa.types.is_null(typ):
+                field_types.setdefault(k, prev)
+            elif pa.types.is_null(prev):
+                field_types[k] = typ
+            elif prev != typ:
+                # Preserve conflicting values as text rather than lose precision.
+                field_types[k] = pa.string()
+
+    return pa.schema([
+        pa.field(name, pa.string() if pa.types.is_null(typ) else typ)
+        for name, typ in sorted(field_types.items())
+    ])
+
+
+def records_to_table(records: list[dict], schema: pa.Schema) -> pa.Table:
+    """Coerce text fields explicitly; retain nulls and native numeric values."""
+    return pa.Table.from_pylist([
+        {
+            field.name: (
+                str(rec[field.name])
+                if pa.types.is_string(field.type) and rec.get(field.name) is not None
+                else rec.get(field.name)
+            )
+            for field in schema
+        }
+        for rec in records
+    ], schema=schema)
 
 
 def convert_cli(args: argparse.Namespace):
-    login(token=HF_TOKEN)
-    cfg = (args.config or re.search(r"ol_dump_(\w+)_latest", args.input_file).group(1)).lower()
+    match = re.search(r"ol_dump_(\w+)_latest", args.input_file)
+    if not args.config and not match:
+        raise ValueError("Cannot infer the dump type; supply --config authors, editions, or works")
+    cfg = (args.config or match.group(1)).lower()
+    if cfg not in {"authors", "editions", "works"}:
+        raise ValueError("--config must be authors, editions, or works")
 
     schema = sniff_schema(args.input_file)
-    schema_json = {name: str(t) for name, t in zip(schema.names, schema.types)}
-    schema_path = f"{cfg}_schema.json"
-    Path(schema_path).write_text(json.dumps(schema_json, indent=2))
+    if not schema.names:
+        raise ValueError("Input contains no fields from valid JSON objects")
     if not args.dry_run:
-        upload_with_chunks(schema_path, f"metadata/{schema_path}")
+        login(token=HF_TOKEN)
 
-    idx = 0                   # part counter
-    parsed = 0                # line counter
-    writer: pq.ParquetWriter | None = None
-    cur_size = 0              # uncompressed bytes in current part
-    buf: list[dict] = []
+    parsed = 0
+    parts = 0
+    # Never overwrite or delete a caller's existing Parquet or schema files.
+    with tempfile.TemporaryDirectory(prefix="openlibrary-convert-") as tmp:
+        schema_path = Path(tmp) / f"{cfg}_schema.json"
+        schema_path.write_text(json.dumps({field.name: str(field.type) for field in schema}))
+        if not args.dry_run:
+            upload_with_chunks(schema_path, f"metadata/{schema_path.name}")
 
-    def out_path(i: int) -> str:
-        return f"{cfg}_{i}.parquet"
+        writer: pq.ParquetWriter | None = None
+        cur_size = 0
+        buf: list[dict] = []
 
-    def start_writer():
-        nonlocal writer
-        return pq.ParquetWriter(out_path(idx), schema, compression="snappy")
+        def out_path() -> Path:
+            return Path(tmp) / f"{cfg}_{parts}.parquet"
 
-    def close_and_upload():
-        nonlocal writer, cur_size, idx
-        if writer:
-            writer.close()
-            if not args.dry_run:
-                upload_with_chunks(out_path(idx), f"{cfg}/{out_path(idx)}")
-            os.remove(out_path(idx))
-            idx += 1
-            writer = None
-            cur_size = 0
+        def close_and_upload():
+            nonlocal writer, cur_size, parts
+            if writer is not None:
+                writer.close()
+                writer = None
+                if not args.dry_run:
+                    upload_with_chunks(out_path(), f"{cfg}/{out_path().name}")
+                out_path().unlink()
+                parts += 1
+                cur_size = 0
 
-    def flush_batch():
-        nonlocal writer, cur_size, buf
-        if not buf:
-            return
-        df = pd.DataFrame(buf)
-
-        for col in schema.names:
-            if col not in df:
-                df[col] = None
-        df = df[schema.names]
-        table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
-
-        if writer is None:
-            writer = start_writer()
-        writer.write_table(table)
-        cur_size += table.nbytes
-        buf.clear()
-
-    with gzip.open(args.input_file, "rt", encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            try:
-                record_json = line.rsplit("\t", 1)[-1]
-                buf.append(_normalize(json.loads(record_json)))
-                parsed += 1
-            except json.JSONDecodeError:
-                continue
-
-            if len(buf) >= BATCH_ROWS:
-                flush_batch()
-
-            if writer and cur_size >= TARGET_BYTES:
+        def flush_batch():
+            nonlocal writer, cur_size
+            if not buf:
+                return
+            table = records_to_table(buf, schema)
+            if writer is None:
+                writer = pq.ParquetWriter(out_path(), schema, compression="snappy")
+            writer.write_table(table)
+            cur_size += table.nbytes
+            buf.clear()
+            if cur_size >= TARGET_BYTES:
                 close_and_upload()
 
-        flush_batch()
-        close_and_upload()
+        try:
+            for rec in iter_records(args.input_file):
+                buf.append(rec)
+                parsed += 1
+                if len(buf) >= BATCH_ROWS:
+                    flush_batch()
+            flush_batch()
+            close_and_upload()
+        finally:
+            if writer is not None:
+                writer.close()
 
-    print(f"📊 Parsed {parsed:,} lines into {idx} ≤3 GB Parquet part(s)")
+    label = "Validated" if args.dry_run else "Parsed"
+    print(f"📊 {label} {parsed:,} lines into {parts} Parquet part(s)")
 
 
 # ────────────────────────────────────────────────────────────────
@@ -296,15 +323,15 @@ def main():
 
     # fetch sub-command
     f = sub.add_parser("fetch")
-    f.add_argument("--only")
-    f.add_argument("--dry-run", action="store_true")
+    f.add_argument("--only", choices=FILES)
+    f.add_argument("--dry-run", action="store_true", help="Show planned operations without network access or file changes")
     f.add_argument("--keep", action="store_true")
 
     # convert sub-command
     c = sub.add_parser("convert")
     c.add_argument("input_file")
-    c.add_argument("--config")
-    c.add_argument("--dry-run", action="store_true")
+    c.add_argument("--config", choices=["authors", "editions", "works"])
+    c.add_argument("--dry-run", action="store_true", help="Validate local conversion in temporary files, without login or uploads")
 
     ns = top.parse_args()
     if ns.cmd == "fetch":
