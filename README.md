@@ -1,77 +1,147 @@
-# OpenLibrary Dataset Uploader
+# Open Library on Hugging Face
 
-A Python pipeline for turning Open Library's author, edition, and work metadata dumps into consistently structured Parquet files on Hugging Face. It archives the raw dumps separately and publishes each converted collection with a schema description.
+Explore Open Library's catalog without starting with a full dump download and a custom parser.
 
-Published output: [sayshara/openlibrary](https://huggingface.co/datasets/sayshara/openlibrary).
+This project turns Open Library's author, edition, and work records into Parquet files on Hugging Face. It makes a large, community-built catalog easier to browse, study, and use in research and software projects.
 
-**Status:** the November 30, 2026 snapshot has been refreshed and verified end to end locally: **115,143,338 records in 33 Parquet files**. Source dumps passed the archive's published checksums, all uploaded parts passed schema and row-count checks, and samples were read back from each published collection. The converter also has 14 automated offline regression tests. Weekly synchronization remains disabled.
+**[Explore the dataset →](https://huggingface.co/datasets/sayshara/openlibrary)**
 
-| Collection | Records | Parquet files |
-| --- | ---: | ---: |
-| Authors | 15,635,340 | 3 |
-| Editions | 57,378,709 | 22 |
-| Works | 42,129,289 | 8 |
+## Why put Open Library on Hugging Face?
 
-[Snapshot provenance, source checksums, and conversion versions](https://huggingface.co/datasets/sayshara/openlibrary/blob/main/metadata/refresh_manifest.json). This is a dated catalog snapshot.
+Open Library publishes [monthly data dumps](https://openlibrary.org/developers/dumps). They are valuable source material, but working with the raw files means handling large compressed downloads and records whose fields and types vary.
 
-## Setup
+The Hugging Face version gives people a more convenient starting point:
 
-Requires Python 3.11 or later.
+- **Look around first.** Browse records in the dataset viewer before writing code.
+- **Start small.** Stream a few records in Python without downloading the entire collection.
+- **Use familiar tools.** Parquet stores data by column and works with tools such as PyArrow, DuckDB, and the Hugging Face Datasets library.
+- **Know what you are using.** The snapshot includes collection schemas, source checksums, record counts, and conversion versions.
+
+You could use it to explore publication patterns, study subjects and languages represented in the catalog, connect authors with works and editions, or prototype search, recommendation, and metadata tools. It contains catalog metadata: names, titles, identifiers, subjects, and related descriptions and details.
+
+Open Library supplies the catalog. This repository handles conversion and publication; it preserves missing information and makes its formatting choices explicit.
+
+## Try the data
+
+You can use the published dataset without installing or running this repository.
+
+For a small Python example, install the [Datasets library](https://huggingface.co/docs/datasets/installation):
+
+```bash
+python -m pip install datasets
+```
+
+Then [stream](https://huggingface.co/docs/datasets/stream) five author records:
+
+```python
+from datasets import load_dataset
+
+authors = load_dataset(
+    "sayshara/openlibrary",
+    "authors",
+    split="train",
+    streaming=True,
+)
+
+for record in authors.take(5):
+    print(record.get("name"), record.get("key"))
+```
+
+Choose `editions` or `works` instead of `authors` to explore those collections. For repeatable research, use the `revision` argument to pin the dataset to a particular Hugging Face commit.
+
+### Verified snapshot
+
+The **November 30, 2026** source snapshot contains **115,143,338 records in 33 Parquet files**.
+
+| Collection | What it describes | Records | Files |
+| --- | --- | ---: | ---: |
+| Authors | Author entries and associated metadata | 15,635,340 | 3 |
+| Editions | Particular editions of books | 57,378,709 | 22 |
+| Works | Entries that bring related editions together | 42,129,289 | 8 |
+
+The full refresh was completed locally. Source dumps passed the archive's published checksums, all uploaded parts passed schema and row-count checks, and samples were read back from every published collection.
+
+[Read the snapshot's provenance and checksums](https://huggingface.co/datasets/sayshara/openlibrary/blob/main/metadata/refresh_manifest.json). This is a dated snapshot; weekly synchronization is currently disabled.
+
+## How the repository works
+
+There are two levels of operation.
+
+**The converter handles one collection at a time.** In `openlibrary_pipeline.py`, `fetch` downloads a current Open Library dump and archives it on Hugging Face. `convert` reads a local dump twice: first to work out a consistent set of columns and types, then to write and upload Parquet files in batches.
+
+**The snapshot refresher coordinates a complete release.** `tools/refresh_snapshot.py` uses pinned source files and checksums, archives the original gzip files, and uploads converted collections to a staging branch. It checks the uploaded files' schemas and row counts before publishing all three collections together in one commit. Obsolete Parquet parts are removed in that same commit.
+
+On Hugging Face, the output is organized as follows:
+
+```text
+main branch
+├── authors/                 Author Parquet files
+├── editions/                Edition Parquet files
+├── works/                   Work Parquet files
+└── metadata/                Schemas and snapshot provenance
+
+backup/raw branch            Original gzip dumps
+```
+
+### How records are represented
+
+- Missing values remain null.
+- Nested lists and objects are stored as JSON strings; parse those strings when you need their contents.
+- Mixed types and integers outside the signed 64-bit range are stored as text to preserve their values.
+- Every Parquet part in a collection uses the same schema.
+- Malformed JSON and non-object records are skipped. The published counts describe the converted records.
+
+These choices make the catalog easier to work with; they do not resolve gaps or inconsistencies in the source metadata.
+
+## Work on the code
+
+Requires Python 3.11 or later. Create and activate a virtual environment, then install the pipeline dependencies:
 
 ```bash
 python -m venv .venv
-# Activate .venv using the command for your shell, then:
+# Activate .venv using the command for your shell.
 python -m pip install -r requirements.txt
-```
-
-For uploads, set `HF_TOKEN` to a Hugging Face token with write access to your destination dataset. Set `HF_REPO_ID` to its `owner/name`; the default is `sayshara/openlibrary`. The destination dataset must already exist. Keep tokens in environment variables or GitHub secrets, never in source files.
-
-The pipeline uses PyArrow, Requests, and huggingface_hub. It does not require a GPU, PyTorch, txtai, or pandas.
-
-## Safe local checks
-
-```bash
 python -m unittest discover -s tests -v
-python openlibrary_pipeline.py fetch --dry-run
-python openlibrary_pipeline.py convert /path/to/ol_dump_authors_latest.txt.gz --dry-run
 ```
 
-- The tests create tiny synthetic dumps and block external calls. They need no credentials.
-- `fetch --dry-run` only describes planned operations: no downloads, authentication, uploads, or file changes.
-- `convert --dry-run` reads an existing local dump and validates Parquet conversion in temporary files, which are removed afterward. It does not authenticate or upload, but still scans the entire local dump twice.
-- Use `--config authors`, `--config editions`, or `--config works` if the local filename does not identify its collection.
+The **14 regression tests** use tiny synthetic dumps and block external calls. They require no credentials. The **Offline pipeline checks** GitHub workflow runs them on pushes and pull requests.
 
-## Full pipeline
+| Start here | Purpose |
+| --- | --- |
+| [openlibrary_pipeline.py](openlibrary_pipeline.py) | Fetching, schema inference, conversion, and uploads |
+| [tools/refresh_snapshot.py](tools/refresh_snapshot.py) | Coordinating the pinned, complete snapshot release |
+| [tests/test_pipeline.py](tests/test_pipeline.py) | Offline checks for types, missing values, schemas, and dry runs |
+| [requirements.txt](requirements.txt) | Pipeline dependencies; the browsing example's `datasets` library is separate |
+| [.github/workflows/](.github/workflows/) | Offline checks and data-refresh workflows |
 
-These commands perform real downloads and uploads. Open Library dumps are large; allow substantial disk space, memory, runtime, and network transfer.
+### Commands and their effects
 
-```bash
-python openlibrary_pipeline.py fetch --only ol_dump_authors_latest.txt.gz --keep
-python openlibrary_pipeline.py convert ol_dump_authors_latest.txt.gz
-```
+| Command | What happens |
+| --- | --- |
+| `python openlibrary_pipeline.py fetch --dry-run` | Describes planned transfers; no network access or file changes |
+| `python openlibrary_pipeline.py convert /path/to/dump.txt.gz --config authors --dry-run` | Validates a local file using temporary Parquet output; no login or upload |
+| `python openlibrary_pipeline.py fetch --only ol_dump_authors_latest.txt.gz --keep` | Downloads and archives the raw authors dump, retaining the local copy |
+| `python openlibrary_pipeline.py convert ol_dump_authors_latest.txt.gz` | Converts the local dump and uploads that collection directly to `main` |
+| `python tools/refresh_snapshot.py` | Runs the pinned, complete download-and-publication process |
 
-Repeat with `editions` or `works` as needed. `fetch --keep` retains the raw local dump for conversion; without `--keep`, fetch deletes its local copy after upload. Conversion uses temporary files and does not retain local Parquet output.
+Conversion dry runs still read the whole local file twice. Full dumps require substantial disk space, processing time, and network transfer. Parquet parts target roughly 3 GB of uncompressed Arrow data; individual batches can exceed that target.
 
-Raw dumps are archived on the destination's `backup/raw` branch. Converted files live under `authors/`, `editions/`, or `works/` on `main`. Schema files are uploaded under `metadata/`.
+For the core script, uploads use `HF_TOKEN` and `HF_REPO_ID`. The destination defaults to `sayshara/openlibrary` and must already exist. `fetch` removes its local raw file after upload unless `--keep` is supplied; conversion removes its temporary Parquet output after use.
 
-## GitHub Actions
+### Notes for maintainers and coding agents
 
-The **Offline pipeline checks** workflow runs on pushes and pull requests. It runs only the small synthetic-data suite.
+For code changes, start with the offline tests. The download, conversion, and refresh commands have the data-transfer effects listed above.
 
-For the separate **OpenLibrary to HuggingFace** workflow:
+The snapshot script is pinned to **November 30, 2026** and **`sayshara/openlibrary`**. It does not use `HF_REPO_ID` to choose its destination. Review its source URLs, checksums, snapshot labels, staging branch, and destination together when preparing a later release.
 
-1. Add the repository secret `HF_TOKEN` with write access to the destination dataset.
-2. Optionally set the repository variable `HF_REPO_ID` (default: `sayshara/openlibrary`).
-3. When ready for real transfers, enable the workflow and run it manually from Actions. Its configured schedule is Mondays at 09:00 UTC.
+`REFRESH_DATA_DIR` selects its working directory, which holds progress in `refresh-state.json`. Keep that directory to resume an interrupted run; use a fresh directory for a new refresh. The script checks the original dataset commit before publication to avoid overwriting concurrent changes.
 
-The separate **Refresh November 2026 snapshot** workflow is manual only. It runs `tools/refresh_snapshot.py`, checks source sizes and checksums, stages all three collections, verifies uploaded Parquet metadata, and publishes the complete snapshot in one commit. It removes obsolete Parquet parts during publication. Its pinned sources and destination are intentionally specific to this snapshot and `sayshara/openlibrary`; update those deliberately for a later snapshot.
+Single-collection CLI uploads leave obsolete parts in place. Use the full snapshot publication path when replacing a complete collection set. The core archive helper splits raw files larger than 5 GiB into pieces; the snapshot refresher archives complete gzip files.
 
-The full refresh reported above was run locally. The hosted manual workflow has not yet completed a full data run. Enabling the older scheduled workflow also enables its weekly transfers.
+The **Refresh November 2026 snapshot** GitHub workflow is manual only. It has not yet completed a full hosted data run. The older **OpenLibrary to HuggingFace** workflow is disabled; enabling it also enables its Monday 09:00 UTC schedule. Its destination can be set with the repository variable `HF_REPO_ID`, and uploads use the repository secret `HF_TOKEN`.
 
-## Data handling and limitations
+## Source and scope
 
-The converter scans each gzip dump twice: once for its complete schema and once to write batches. Missing values remain null. Fields with conflicting non-null types become text, preserving values without numeric precision loss. Nested lists and objects become JSON strings. Malformed JSON and non-object records are skipped.
+Credit for the catalog belongs to [Open Library](https://openlibrary.org/) and its contributors. See the [source dump documentation](https://openlibrary.org/developers/dumps) and the [published dataset card](https://huggingface.co/datasets/sayshara/openlibrary) for provenance and licensing information.
 
-Every Parquet part in a collection uses the same schema. Part sizes target approximately 3 GB of uncompressed Arrow data; a batch can exceed that target. Very large records or dumps can still exceed runner resources. Single-collection CLI uploads do not prune obsolete output parts. The full snapshot refresher removes obsolete parts as part of its atomic publication.
-
-This project handles Open Library metadata; it does not establish permission to redistribute book texts or other associated content. See [Open Library's data information](https://openlibrary.org/developers/dumps) for the source dumps and terms.
+This project publishes catalog metadata. Book texts and cover images are outside this pipeline.
