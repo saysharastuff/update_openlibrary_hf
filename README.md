@@ -4,7 +4,15 @@ A Python pipeline for turning Open Library's author, edition, and work metadata 
 
 Published output: [sayshara/openlibrary](https://huggingface.co/datasets/sayshara/openlibrary).
 
-**Status:** the conversion and dry-run paths have automated offline regression checks. The full download-and-upload pipeline has not been revalidated against current dumps. Scheduled synchronization is currently disabled; the published dataset is a snapshot, not a live feed.
+**Status:** the November 30, 2026 snapshot has been refreshed and verified end to end locally: **115,143,338 records in 33 Parquet files**. Source dumps passed the archive's published checksums, all uploaded parts passed schema and row-count checks, and samples were read back from each published collection. The converter also has 14 automated offline regression tests. Weekly synchronization remains disabled.
+
+| Collection | Records | Parquet files |
+| --- | ---: | ---: |
+| Authors | 15,635,340 | 3 |
+| Editions | 57,378,709 | 22 |
+| Works | 42,129,289 | 8 |
+
+[Snapshot provenance, source checksums, and conversion versions](https://huggingface.co/datasets/sayshara/openlibrary/blob/main/metadata/refresh_manifest.json). This is a dated catalog snapshot.
 
 ## Setup
 
@@ -56,12 +64,14 @@ For the separate **OpenLibrary to HuggingFace** workflow:
 2. Optionally set the repository variable `HF_REPO_ID` (default: `sayshara/openlibrary`).
 3. When ready for real transfers, enable the workflow and run it manually from Actions. Its configured schedule is Mondays at 09:00 UTC.
 
-Updating the code does not constitute an end-to-end validation. Revalidate a real upload before describing the scheduled service as operational.
+The separate **Refresh November 2026 snapshot** workflow is manual only. It runs `tools/refresh_snapshot.py`, checks source sizes and checksums, stages all three collections, verifies uploaded Parquet metadata, and publishes the complete snapshot in one commit. It removes obsolete Parquet parts during publication. Its pinned sources and destination are intentionally specific to this snapshot and `sayshara/openlibrary`; update those deliberately for a later snapshot.
+
+The full refresh reported above was run locally. The hosted manual workflow has not yet completed a full data run. Enabling the older scheduled workflow also enables its weekly transfers.
 
 ## Data handling and limitations
 
 The converter scans each gzip dump twice: once for its complete schema and once to write batches. Missing values remain null. Fields with conflicting non-null types become text, preserving values without numeric precision loss. Nested lists and objects become JSON strings. Malformed JSON and non-object records are skipped.
 
-Every Parquet part in a collection uses the same schema. Part sizes target approximately 3 GB of uncompressed Arrow data; a batch can exceed that target. Very large records or dumps can still exceed runner resources. The workflow does not currently prune obsolete output parts when a newer dump produces fewer parts.
+Every Parquet part in a collection uses the same schema. Part sizes target approximately 3 GB of uncompressed Arrow data; a batch can exceed that target. Very large records or dumps can still exceed runner resources. Single-collection CLI uploads do not prune obsolete output parts. The full snapshot refresher removes obsolete parts as part of its atomic publication.
 
 This project handles Open Library metadata; it does not establish permission to redistribute book texts or other associated content. See [Open Library's data information](https://openlibrary.org/developers/dumps) for the source dumps and terms.
